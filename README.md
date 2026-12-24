@@ -1,6 +1,10 @@
-# SQL Column Extractor
+<h1 align="center">SQL Column Extractor</h1>
 
-Extract table.column references from SQL files and output to CSV/Excel format. Processes folders recursively and tracks which file each column reference comes from.
+<p align="center">Every table.column your queries touch, with aliases resolved.</p>
+
+<img src=".github/images/banner.png" width="100%" alt="SQL Column Extractor">
+
+Reads folders of SQL files and writes every column reference to CSV or Excel, along with the file it came from.
 
 ## Features
 
