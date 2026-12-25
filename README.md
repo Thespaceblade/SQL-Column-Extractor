@@ -11,7 +11,7 @@ Reads folders of SQL files and writes every column reference to CSV or Excel, al
 ## Features
 
 - Extracts fully qualified table.column references from SQL queries
-- **Guaranteed no aliases in output** - All table aliases are resolved to actual table names
+- **No table or subquery aliases in output** - Aliases are resolved to the actual table, including through nested subqueries and `SELECT *`
 - **Scope-aware alias resolution** - Correctly handles alias shadowing in nested queries (e.g., same alias `[t]` in outer query vs subquery resolves to different tables)
 - **Enhanced alias lookup** - Multiple fallback strategies ensure maximum resolution success (case-insensitive, bracket-aware, scope-aware)
 - **Strict validation** - Unresolved aliases are filtered out to prevent aliases from appearing in output
@@ -52,7 +52,7 @@ Reads folders of SQL files and writes every column reference to CSV or Excel, al
 ## Installation
 
 ```bash
-pip install sqlglot pandas openpyxl
+pip install sqlglot sqlparse pandas openpyxl
 ```
 
 Or install from requirements.txt:
@@ -213,6 +213,23 @@ alias_shadowing,Default,Schema2.Table2.Column3
 
 Note: The same alias `[t]` in the outer query resolves to `Schema1.Table1`, while `[t]` in the subquery resolves to `Schema2.Table2`. This is handled correctly by scope-aware alias resolution.
 
+**Input SQL File** (subqueries): `subquery.sql`
+```sql
+SELECT x.email, o.total
+FROM (SELECT * FROM dbo.users) x
+JOIN (SELECT user_id, SUM(amount) AS total FROM dbo.orders GROUP BY user_id) o
+  ON o.user_id = x.id;
+```
+
+**Output CSV** (`x` and `o` are traced back to the tables they read):
+```csv
+ReportName,Dataset,ColumnName
+subquery,Default,dbo.orders.amount
+subquery,Default,dbo.orders.user_id
+subquery,Default,dbo.users.email
+subquery,Default,dbo.users.id
+```
+
 ## How It Works
 
 1. **Filename Parsing**: Extracts Report Name and Dataset from SQL filename
@@ -255,8 +272,9 @@ Note: The same alias `[t]` in the outer query resolves to `Schema1.Table1`, whil
 
 - Unqualified columns in multi-table queries use fallback to first table in FROM clause if table cannot be determined from context
 - Columns with unresolvable table references (e.g., nonexistent_table.column) are skipped, except for originally unqualified columns which are included with fallback table
-- Derived table references (subqueries, CROSS APPLY results) appear as `derived_alias.column` since there's no underlying physical table (this is correct behavior)
-- CTE references appear as `CTE_name.column` (this is correct behavior for CTEs)
+- Values a query computes (such as `SUM(amount) AS total`) aren't table columns, so they are left out; the columns used to compute them are listed
+- There is no database schema to check against, so when `SELECT *` covers several joined tables, a column that could belong to any of them is assigned to the first
+- CTE references appear as `CTE_name.column`, alongside the real columns the CTE reads
 - Some SQL dialects may require explicit `--dialect` specification
 - Very large SQL files may take longer to process
 - CSV format does not support filters or auto-formatting (Excel only)
@@ -266,12 +284,20 @@ Note: The same alias `[t]` in the outer query resolves to `Schema1.Table1`, whil
 
 - Python 3.7+
 - sqlglot >= 24.0.0
+- sqlparse >= 0.4.0 (for the fallback parser)
 - pandas >= 2.0.0 (for Excel output)
 - openpyxl >= 3.0.0 (for Excel output)
 
 ## License
 
 MIT License
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest
+```
 
 ## Contributing
 

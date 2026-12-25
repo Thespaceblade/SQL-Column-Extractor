@@ -1283,6 +1283,248 @@ def resolve_unqualified_columns(stmt: exp.Expression, alias_map: dict) -> dict:
     return column_to_table
 
 
+# Older sqlglot releases have no SetOperation; there, EXCEPT and INTERSECT are Unions
+SET_OPERATION = getattr(exp, "SetOperation", exp.Union)
+
+
+class ColumnTracer:
+    """
+    Follow a column back to the table it is really read from.
+
+    A subquery's alias is not a table, so `x.email` in
+    `SELECT x.email FROM (SELECT * FROM dbo.users) x` has to be reported as
+    `dbo.users.email`. Columns a subquery lists explicitly are already reported
+    where the subquery reads them, so only `*` needs following further down.
+    """
+
+    _SCOPES = (exp.Select, exp.Update, exp.Delete, exp.Merge)
+
+    def __init__(self, stmt: exp.Expression):
+        self.ctes = {}
+        for cte in stmt.find_all(exp.CTE):
+            self.ctes.setdefault(strip_brackets(cte.alias_or_name).lower(), cte)
+        self._sources_cache = {}
+
+    def trace(self, col: exp.Column, resolve_unqualified: bool = True) -> Optional[list]:
+        """
+        Return the real columns behind `col`. An empty list means there is nothing
+        more to report; None means this class can't tell and the caller should
+        fall back to the alias maps.
+        """
+        if col.args.get("db") or isinstance(col.this, exp.Star):
+            return None
+        name = strip_brackets(col.name)
+        qualifier = strip_brackets(col.table).lower() if col.table else ""
+
+        pivot = col.find_ancestor(exp.Pivot, *self._SCOPES)
+        if isinstance(pivot, exp.Pivot):
+            if self._is_generated_by(pivot, col):
+                return []
+            return self._origin(pivot.parent, name, set(), skip_pivots=True)
+
+        if not qualifier and self._is_order_by_output_name(col, name):
+            return []
+
+        node = col.parent
+        while node is not None and not isinstance(node, exp.CTE):
+            if isinstance(node, self._SCOPES):
+                sources = self._sources(node)
+                if qualifier:
+                    if qualifier in sources:
+                        return self._origin(sources[qualifier], name, set())
+                elif isinstance(node, exp.Select):
+                    if not resolve_unqualified:
+                        return None
+                    exposed, candidates = self._candidates(sources.values(), name)
+                    if exposed:
+                        return []
+                    if len(candidates) == 1:
+                        return self._origin(candidates[0], name, set())
+                    if candidates:
+                        if any(isinstance(c, exp.Table) for c in candidates):
+                            return None
+                        return self._origin(candidates[0], name, set())
+                    if sources:
+                        # Nothing here can supply it, e.g. a function's own columns
+                        if not node.parent_select:
+                            return []
+            node = node.parent
+        return None
+
+    def _sources(self, scope: exp.Expression) -> dict:
+        """Map each alias (lowercase) in a FROM/JOIN/APPLY/USING clause to its expression."""
+        if id(scope) in self._sources_cache:
+            return self._sources_cache[id(scope)]
+        found = {}
+
+        def add(node):
+            if isinstance(node, (exp.From, exp.Join)):
+                node = node.this
+            if isinstance(node, exp.Paren):
+                node = node.this
+            if not isinstance(node, exp.Expression):
+                return
+            pivots = [p for p in node.args.get("pivots") or [] if p.alias]
+            key = pivots[-1].alias if pivots else node.alias_or_name
+            if key:
+                found[strip_brackets(key).lower()] = node
+            elif isinstance(node, exp.Subquery) and isinstance(node.this, exp.Table):
+                add(node.this)
+            for nested in (node.args.get("joins") or []) + (node.args.get("laterals") or []):
+                add(nested)
+
+        if not isinstance(scope, exp.Select):
+            add(scope.this)
+        for key in ("from", "from_", "using"):
+            value = scope.args.get(key)
+            for node in value if isinstance(value, list) else [value]:
+                add(node)
+        for node in (scope.args.get("joins") or []) + (scope.args.get("laterals") or []):
+            add(node)
+        self._sources_cache[id(scope)] = found
+        return found
+
+    @staticmethod
+    def _query(node: exp.Expression) -> Optional[exp.Expression]:
+        """The SELECT or UNION inside a derived table, or None if there isn't one."""
+        while isinstance(node, (exp.Subquery, exp.Lateral, exp.Paren, exp.CTE)):
+            node = node.this
+        return node if isinstance(node, (exp.Select, SET_OPERATION)) else None
+
+    def _branches(self, query: Optional[exp.Expression]) -> list:
+        """The SELECTs that feed a query: one, or one per side of a UNION."""
+        query = self._query(query) if query is not None else None
+        if isinstance(query, SET_OPERATION):
+            return self._branches(query.this) + self._branches(query.expression)
+        return [query] if query is not None else []
+
+    @staticmethod
+    def _is_star(projection: exp.Expression) -> bool:
+        return isinstance(projection, exp.Star) or (
+            isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star))
+
+    @staticmethod
+    def _renamed_columns(node: exp.Expression) -> set:
+        """Names given in the alias itself, as in `(SELECT ...) AS x(a, b)`."""
+        alias = node.args.get("alias")
+        columns = alias.args.get("columns") if isinstance(alias, exp.TableAlias) else None
+        return {strip_brackets(c.name).lower() for c in columns or []}
+
+    def _candidates(self, sources, name: str) -> tuple:
+        """
+        Work out which sources could supply an unqualified column. Returns
+        (True, []) when a derived table names it outright, otherwise
+        (False, [real tables and `SELECT *` subqueries]).
+        """
+        candidates = []
+        for source in sources:
+            if any(name.lower() in self._generated_names(p) for p in source.args.get("pivots") or []):
+                return True, []
+            if isinstance(source, exp.Table):
+                if source.name:
+                    candidates.append(source)
+                continue
+            if name.lower() in self._renamed_columns(source):
+                return True, []
+            branches = self._branches(source)
+            for select in branches:
+                if any(not self._is_star(p) and strip_brackets(p.alias_or_name).lower() == name.lower()
+                       for p in select.expressions):
+                    return True, []
+            if any(self._is_star(p) for select in branches for p in select.expressions):
+                candidates.append(source)
+        return False, candidates
+
+    def _origin(self, source: exp.Expression, name: str, seen: set, skip_pivots: bool = False) -> list:
+        """Real columns that `name` comes from when read out of `source`."""
+        if id(source) in seen:
+            return []
+        seen = seen | {id(source)}
+
+        if not skip_pivots and any(
+                name.lower() in self._generated_names(p) for p in source.args.get("pivots") or []):
+            return []
+
+        if isinstance(source, exp.Table):
+            if not source.name:
+                return []
+            parts = [strip_brackets(p) for p in (source.catalog, source.db, source.name) if p]
+            result = [".".join(parts + [name])]
+            cte = self.ctes.get(parts[0].lower()) if len(parts) == 1 else None
+            if cte is not None:
+                # CTE columns keep the CTE's name; also report what a `*` inside it reads
+                result += self._through_star(cte, name, seen)
+            return result
+
+        if name.lower() in self._renamed_columns(source):
+            return []
+        return self._through_star(source, name, seen)
+
+    def _through_star(self, source: exp.Expression, name: str, seen: set) -> list:
+        """Follow `name` through any `*` or `alias.*` in the query behind `source`."""
+        if id(source) in seen and not isinstance(source, (exp.Subquery, exp.Lateral)):
+            return []
+        seen = seen | {id(source)}
+        result = []
+        for select in self._branches(source):
+            projections = select.expressions
+            if any(not self._is_star(p) and strip_brackets(p.alias_or_name).lower() == name.lower()
+                   for p in projections):
+                continue
+            sources = self._sources(select)
+            reachable = []
+            for projection in projections:
+                if isinstance(projection, exp.Star):
+                    reachable += list(sources.values())
+                elif self._is_star(projection):
+                    starred = sources.get(strip_brackets(projection.table).lower())
+                    if starred is not None:
+                        reachable.append(starred)
+            exposed, candidates = self._candidates(reachable, name)
+            if not exposed and candidates:
+                # Without a schema, several candidates are ambiguous: use the first,
+                # like the FROM clause fallback for unqualified columns
+                result += self._origin(candidates[0], name, seen)
+        return result
+
+    @staticmethod
+    def _generated_names(pivot: exp.Pivot) -> set:
+        """Columns a PIVOT or UNPIVOT creates, which exist in no table."""
+        names = set()
+        if pivot.args.get("unpivot"):
+            for value in pivot.expressions:
+                names.update(c.name.lower() for c in value.find_all(exp.Column, exp.Identifier))
+        else:
+            names.update(c.name.lower() for c in pivot.args.get("columns") or [])
+            names.update(e.alias.lower() for e in pivot.expressions if e.alias)
+        # sqlglot renamed "field" to "fields" when it added multi-column pivots
+        for field in pivot.args.get("fields") or [pivot.args.get("field")]:
+            if not isinstance(field, exp.In):
+                continue
+            if pivot.args.get("unpivot"):
+                names.add(field.this.name.lower())
+            else:
+                names.update(v.alias_or_name.lower() for v in field.expressions)
+        return {strip_brackets(n) for n in names}
+
+    @staticmethod
+    def _is_generated_by(pivot: exp.Pivot, col: exp.Column) -> bool:
+        """True if `col` is written inside the PIVOT clause but names something it creates."""
+        field = col.find_ancestor(exp.In, exp.Pivot)
+        in_value_list = isinstance(field, exp.In) and any(
+            col is node for value in field.expressions for node in value.walk())
+        return not in_value_list if pivot.args.get("unpivot") else in_value_list
+
+    @staticmethod
+    def _is_order_by_output_name(col: exp.Column, name: str) -> bool:
+        """ORDER BY can name an output alias, e.g. `SELECT SUM(x) AS total ... ORDER BY total`."""
+        order = col.find_ancestor(exp.Order, exp.Window, exp.Select)
+        if not isinstance(order, exp.Order) or not isinstance(order.parent, exp.Select):
+            return False
+        return any(isinstance(p, exp.Alias) and strip_brackets(p.alias).lower() == name.lower()
+                   for p in order.parent.expressions)
+
+
 def format_parse_error(error: Exception, sql: str, dialect: Optional[str] = None, statement_num: Optional[int] = None) -> str:
     """
     Format a parse error with detailed information.
@@ -1447,6 +1689,14 @@ def normalize_dialect(dialect: Optional[str]) -> Optional[str]:
     return dialect_map.get(dialect_lower, dialect)  # Return original if not in map
 
 
+# Keywords that can follow a table name where an alias would otherwise be
+FALLBACK_NOT_ALIASES = {
+    'AS', 'ON', 'WHERE', 'AND', 'OR', 'SET', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS',
+    'OUTER', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'EXCEPT', 'INTERSECT', 'WITH', 'PIVOT', 'UNPIVOT',
+    'SELECT', 'VALUES', 'USING', 'WHEN', 'LIMIT', 'FOR', 'OPTION',
+}
+
+
 def fallback_extract_columns(sql: str, enable_unqualified_resolution: bool = True) -> list:
     """
     Fallback tolerant parser using sqlparse tokenizer + regex extraction.
@@ -1477,41 +1727,32 @@ def fallback_extract_columns(sql: str, enable_unqualified_resolution: bool = Tru
         
         sql_text = sql.upper()
         
-        # Extract table aliases using regex patterns
-        # Pattern: FROM table [AS] alias or JOIN table [AS] alias
-        alias_patterns = [
-            r'(?:FROM|JOIN)\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?',
-            r'(\w+)\s+(?:AS\s+)?(\w+)\s+(?:JOIN|,|WHERE)',
-        ]
-        
+        # Extract tables and their aliases, e.g. FROM [dbo].[users] AS u
         alias_map = {}
-        for pattern in alias_patterns:
-            for match in re.finditer(pattern, sql_text, re.IGNORECASE):
-                table = match.group(1)
-                alias = match.group(2) if match.lastindex >= 2 and match.group(2) else None
-                if alias and alias.upper() not in ['AS', 'ON', 'WHERE', 'AND', 'OR']:
-                    alias_map[alias.upper()] = table.upper()
-                # Also map table to itself
-                alias_map[table.upper()] = table.upper()
+        table_pattern = r'\b(?:FROM|JOIN|APPLY|INTO|UPDATE)\s+((?:\[?\w+\]?\.)*\[?\w+\]?)(?!\s*\()(?:\s+(?:AS\s+)?\[?(\w+)\]?)?'
+        for match in re.finditer(table_pattern, sql_text):
+            table = match.group(1).replace('[', '').replace(']', '')
+            alias = match.group(2)
+            if table in ('SELECT', 'VALUES'):
+                continue
+            alias_map.setdefault(table, table)
+            alias_map.setdefault(table.split('.')[-1], table)
+            if alias and alias not in FALLBACK_NOT_ALIASES:
+                alias_map[alias] = table
         
         # Extract table.column patterns using regex
-        # Pattern: table.column or alias.column
-        column_pattern = r'\b(\w+)\.(\w+)\b'
+        column_pattern = r'(?<![\w.\]])((?:\[?\w+\]?\.)+)\[?(\w+)\]?(?![\w.(])'
         
         for match in re.finditer(column_pattern, sql_text):
-            table_ref = match.group(1).upper()
-            col_name = match.group(2).upper()
+            table_ref = match.group(1).rstrip('.').replace('[', '').replace(']', '')
+            col_name = match.group(2)
             
-            # Skip if it's a function call (e.g., COUNT(*), MAX(col))
-            if col_name == '*':
+            # Skip aliases that can't be tied to a table, such as a subquery's
+            actual_table = alias_map.get(table_ref)
+            if actual_table is None or f"{table_ref}.{col_name}" in alias_map:
                 continue
             
-            # Resolve alias to table name
-            actual_table = alias_map.get(table_ref, table_ref)
-            
-            # Build qualified name
-            qualified_name = f"{actual_table}.{col_name}"
-            columns.append(qualified_name)
+            columns.append(f"{actual_table}.{col_name}")
         
         # If unqualified resolution is enabled, try to infer table names
         if enable_unqualified_resolution and columns:
@@ -1689,9 +1930,17 @@ def extract_table_columns(sql: str, dialect: Optional[str] = None, filepath: Opt
                                     return ".".join(parts)
                         return None
                     
+                    tracer = ColumnTracer(stmt)
+                    
                     # Find all column references (including WHERE, JOIN, HAVING, etc.)
                     for col in stmt.find_all(exp.Column):
                         if col.name:
+                            # Follow the column to its real table, through any subqueries
+                            traced = tracer.trace(col, enable_unqualified_resolution)
+                            if traced is not None:
+                                columns.extend(traced)
+                                continue
+                            
                             # Track if this column was originally unqualified (no table reference)
                             was_unqualified = col.table is None or (isinstance(col.table, str) and not col.table.strip())
                             
